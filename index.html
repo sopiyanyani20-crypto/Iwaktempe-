@@ -1,0 +1,101 @@
+-- Galeri Foto: semua pengaturan database dalam satu file.
+-- Tempel seluruh isinya di Supabase SQL Editor, ganti EMAIL_ANDA di baris paling bawah, lalu Run.
+-- Aman dijalankan ulang.
+
+-- ===== Kiriman (foto/video) =====
+create table if not exists public.photos (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  path text not null,
+  name text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.photos add column if not exists kind text not null default 'image';
+alter table public.photos add column if not exists caption text;
+-- Nama yang tampil ke pengguna lain: bagian email sebelum tanda @
+alter table public.photos add column if not exists author text default split_part(coalesce(auth.jwt() ->> 'email', ''), '@', 1);
+-- Email lengkap tidak disimpan di kiriman agar tidak terlihat pengguna lain
+alter table public.photos drop column if exists email;
+
+alter table public.photos enable row level security;
+drop policy if exists "lihat foto sendiri" on public.photos;
+drop policy if exists "admin lihat semua foto" on public.photos;
+drop policy if exists "login lihat semua kiriman" on public.photos;
+create policy "login lihat semua kiriman" on public.photos for select to authenticated using (true);
+drop policy if exists "tambah foto sendiri" on public.photos;
+create policy "tambah foto sendiri" on public.photos for insert to authenticated with check (auth.uid() = user_id);
+drop policy if exists "hapus foto sendiri" on public.photos;
+create policy "hapus foto sendiri" on public.photos for delete to authenticated using (auth.uid() = user_id);
+
+-- ===== Like =====
+create table if not exists public.likes (
+  photo_id uuid not null references public.photos(id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  primary key (photo_id, user_id)
+);
+alter table public.likes enable row level security;
+drop policy if exists "login lihat like" on public.likes;
+create policy "login lihat like" on public.likes for select to authenticated using (true);
+drop policy if exists "beri like" on public.likes;
+create policy "beri like" on public.likes for insert to authenticated with check (auth.uid() = user_id);
+drop policy if exists "cabut like" on public.likes;
+create policy "cabut like" on public.likes for delete to authenticated using (auth.uid() = user_id);
+
+-- ===== Komentar =====
+create table if not exists public.comments (
+  id uuid primary key default gen_random_uuid(),
+  photo_id uuid not null references public.photos(id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  author text default split_part(coalesce(auth.jwt() ->> 'email', ''), '@', 1),
+  body text not null check (char_length(body) between 1 and 500),
+  created_at timestamptz not null default now()
+);
+alter table public.comments enable row level security;
+drop policy if exists "login lihat komentar" on public.comments;
+create policy "login lihat komentar" on public.comments for select to authenticated using (true);
+drop policy if exists "tulis komentar" on public.comments;
+create policy "tulis komentar" on public.comments for insert to authenticated with check (auth.uid() = user_id);
+
+-- ===== Admin =====
+create table if not exists public.admins (
+  user_id uuid primary key references auth.users(id) on delete cascade
+);
+alter table public.admins enable row level security;
+drop policy if exists "baca status admin sendiri" on public.admins;
+create policy "baca status admin sendiri" on public.admins for select using (auth.uid() = user_id);
+
+create or replace function public.is_admin()
+returns boolean language sql security definer set search_path = public stable
+as $$ select exists (select 1 from public.admins where user_id = auth.uid()); $$;
+
+drop policy if exists "admin hapus semua foto" on public.photos;
+create policy "admin hapus semua foto" on public.photos for delete to authenticated using (public.is_admin());
+
+drop policy if exists "hapus komentar sendiri atau admin" on public.comments;
+create policy "hapus komentar sendiri atau admin" on public.comments for delete to authenticated
+  using (auth.uid() = user_id or public.is_admin());
+
+-- ===== Penyimpanan file (bucket privat; pengguna login boleh melihat) =====
+insert into storage.buckets (id, name, public) values ('photos', 'photos', false) on conflict (id) do nothing;
+
+drop policy if exists "baca file sendiri" on storage.objects;
+drop policy if exists "admin baca semua file" on storage.objects;
+drop policy if exists "login baca semua file" on storage.objects;
+create policy "login baca semua file" on storage.objects for select to authenticated using (bucket_id = 'photos');
+
+drop policy if exists "unggah file sendiri" on storage.objects;
+create policy "unggah file sendiri" on storage.objects for insert to authenticated
+  with check (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
+
+drop policy if exists "hapus file sendiri" on storage.objects;
+create policy "hapus file sendiri" on storage.objects for delete to authenticated
+  using (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
+
+drop policy if exists "admin hapus semua file" on storage.objects;
+create policy "admin hapus semua file" on storage.objects for delete to authenticated
+  using (bucket_id = 'photos' and public.is_admin());
+
+-- ===== Jadikan akun Anda admin (akun harus sudah terdaftar di situs) =====
+insert into public.admins (user_id)
+select id from auth.users where email = 'sopiyanyani20@gmail.com'
+on conflict do nothing;
